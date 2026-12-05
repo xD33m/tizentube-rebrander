@@ -161,9 +161,10 @@ fresh download. All three directories are gitignored.
 Every build is signed with a dedicated keystore, generated on first run at
 `keystore/tizentube.keystore` (gitignored). So once an app has been rebranded,
 later runs update it in place with `adb install -r` and its settings and logins
-survive. **Back the keystore up** — builds signed with any other key can't update
-in place. Override it with the `KEYSTORE`, `KEYSTORE_ALIAS` and `KEYSTORE_PASS`
-environment variables.
+survive. Its random password is generated alongside it in
+`keystore/tizentube.keystore.pass`. **Back both files up** — builds signed with any
+other key can't update in place. Override them with the `KEYSTORE`,
+`KEYSTORE_ALIAS`, `KEYSTORE_PASS` and `KEYSTORE_PASS_FILE` environment variables.
 
 If the installed copy has a different signature (the upstream release, or a build
 signed with another key), the script backs up the app's data to `backups/` via

@@ -56,7 +56,9 @@ BACKUP_DIR="${SCRIPT_DIR}/backups"
 # exists, which differs per machine. Keep this file safe — it's gitignored.
 KEYSTORE="${KEYSTORE:-${SCRIPT_DIR}/keystore/tizentube.keystore}"
 KEYSTORE_ALIAS="${KEYSTORE_ALIAS:-tizentube}"
-KEYSTORE_PASS="${KEYSTORE_PASS:-tizentube}"
+# The password comes from $KEYSTORE_PASS, or else from a file next to the
+# keystore. Both are generated together on first run; never hard-code it.
+KEYSTORE_PASS_FILE="${KEYSTORE_PASS_FILE:-${KEYSTORE}.pass}"
 
 # ──────────────────────────── parse args ──────────────────────────
 while [[ $# -gt 0 ]]; do
@@ -470,13 +472,27 @@ ok "APK rebuilt."
 if [[ ! -f "$KEYSTORE" ]]; then
   info "No signing keystore found — generating one at ${KEYSTORE}..."
   mkdir -p "$(dirname "$KEYSTORE")"
-  keytool -genkeypair -keystore "$KEYSTORE" -alias "$KEYSTORE_ALIAS"     -storepass "$KEYSTORE_PASS" -keypass "$KEYSTORE_PASS"     -keyalg RSA -keysize 2048 -validity 36500     -dname "CN=Rebrander" &>/dev/null     || fail "Failed to generate keystore."
-  ok "Keystore created. Back it up — future updates must be signed with it to keep app data."
+  if [[ -z "${KEYSTORE_PASS:-}" ]]; then
+    KEYSTORE_PASS=$(od -An -N24 -tx1 /dev/urandom | tr -d ' \n')
+    (umask 077 && printf '%s\n' "$KEYSTORE_PASS" > "$KEYSTORE_PASS_FILE")
+  fi
+  keytool -genkeypair -keystore "$KEYSTORE" -alias "$KEYSTORE_ALIAS" \
+    -storepass "$KEYSTORE_PASS" -keypass "$KEYSTORE_PASS" \
+    -keyalg RSA -keysize 2048 -validity 36500 \
+    -dname "CN=Rebrander" &>/dev/null \
+    || fail "Failed to generate keystore."
+  ok "Keystore created. Back up ${KEYSTORE} and its password file ${KEYSTORE_PASS_FILE} — future updates must be signed with this key to keep app data."
+elif [[ -z "${KEYSTORE_PASS:-}" ]]; then
+  [[ -f "$KEYSTORE_PASS_FILE" ]] \
+    || fail "No password for ${KEYSTORE}. Set KEYSTORE_PASS or put it in ${KEYSTORE_PASS_FILE}."
+  KEYSTORE_PASS=$(tr -d '\r\n' < "$KEYSTORE_PASS_FILE")
 fi
 
 SIGNED_DIR="${WORK_DIR}/signed"
 info "Signing APK with uber-apk-signer (v2+v3)..."
-java -jar "$UBER_SIGNER_JAR" -a "$UNSIGNED_APK" -o "$SIGNED_DIR"   --ks "$KEYSTORE" --ksAlias "$KEYSTORE_ALIAS"   --ksPass "$KEYSTORE_PASS" --ksKeyPass "$KEYSTORE_PASS" 2>&1 | tail -5
+java -jar "$UBER_SIGNER_JAR" -a "$UNSIGNED_APK" -o "$SIGNED_DIR" \
+  --ks "$KEYSTORE" --ksAlias "$KEYSTORE_ALIAS" \
+  --ksPass "$KEYSTORE_PASS" --ksKeyPass "$KEYSTORE_PASS" 2>&1 | tail -5
 
 SIGNED_APK=$(find "$SIGNED_DIR" -name "*.apk" ! -name "*.idsig" | head -1)
 if [[ -z "$SIGNED_APK" ]] || [[ ! -f "$SIGNED_APK" ]]; then
