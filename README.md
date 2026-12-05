@@ -128,15 +128,17 @@ In more detail:
 - **ARM only for TizenTube.** Devices reporting an ABI other than `arm64-v8a`,
   `armeabi-v7a` or `armeabi` are rejected, because those are the APKs the project
   publishes. `--dry-run` builds the arm64 APK.
-- **Debug signing key.** Builds are signed with uber-apk-signer's debug key. That
-  is fine for sideloading onto your own TV and keeps updates in place, but it is
-  not a key to publish APKs with.
+- **Self-generated signing key.** Builds are signed with a keystore the script
+  generates locally. That is fine for sideloading onto your own TV and keeps
+  updates in place, but losing it means the next update has to migrate app data,
+  and it is not a key to publish APKs with.
 - **Tied to upstream layouts.** Asset names, resource paths and release file
   names are hard-coded per profile. If an upstream release changes them, the run
   stops with an error rather than producing a half-rebranded APK.
 - **Unauthenticated GitHub API.** The release lookup does not use a token, so it
   is subject to GitHub's anonymous rate limit. Pin `--release` if you hit it.
-- **Interactive.** A missing dependency triggers a `[Y/n]` prompt, so the
+- **Interactive.** A missing dependency triggers a `[Y/n]` prompt (as does a
+  reinstall whose app data can't be backed up), so the
   script is meant to be run from a terminal.
 - **No device in CI.** CI runs ShellCheck, a syntax and line ending check and a
   CLI smoke test. The download, patch and install path is verified by hand on a
@@ -156,18 +158,22 @@ fresh download. All three directories are gitignored.
 
 ## Keeping your app data
 
-Every build is signed with uber-apk-signer's debug key, and that key is the same
-every time. So once an app has been rebranded, later runs update it in place with
-`adb install -r` and its settings and logins survive.
+Every build is signed with a dedicated keystore, generated on first run at
+`keystore/tizentube.keystore` (gitignored). So once an app has been rebranded,
+later runs update it in place with `adb install -r` and its settings and logins
+survive. **Back the keystore up** — builds signed with any other key can't update
+in place. Override it with the `KEYSTORE`, `KEYSTORE_ALIAS` and `KEYSTORE_PASS`
+environment variables.
 
-A clean install (uninstall first, data lost) only happens when the installed copy
-has a different signature — the upstream release, or nothing installed yet. Pass
-`--clean-install` to force one.
+If the installed copy has a different signature (the upstream release, or a build
+signed with another key), the script backs up the app's data to `backups/` via
+`adb run-as`, reinstalls, and restores it. This works for debuggable builds such as
+TizenTube Cobalt; if a backup isn't possible, it asks before wiping anything. Pass
+`--clean-install` to deliberately start fresh.
 
 ## Notes
 
 - Network debugging must be enabled on your Android TV device (Settings → Developer Options → Network Debugging)
-- The script uses a debug signing key — this is fine for sideloaded apps
 - A clean install (first install, or `--clean-install`) wipes the app's local settings and logins; later runs update in place and keep them
 - If `--release` is omitted, the latest release is automatically fetched from GitHub
 - Supports [NO_COLOR](https://no-color.org/) — set `NO_COLOR=1` to disable colored output

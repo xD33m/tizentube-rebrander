@@ -22,3 +22,5 @@ Desktop.ini
 .vscode/
 *.swp
 *.swo
+/backups/
+/keystore/

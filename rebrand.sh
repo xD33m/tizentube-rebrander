@@ -47,6 +47,16 @@ UBER_SIGNER_JAR="${TOOLS_DIR}/uber-apk-signer.jar"
 WORK_DIR="${SCRIPT_DIR}/build"
 CACHE_DIR="${SCRIPT_DIR}/.cache"
 DIST_DIR="${SCRIPT_DIR}/dist"
+BACKUP_DIR="${SCRIPT_DIR}/backups"
+
+# Dedicated signing key. Android only allows in-place updates (keeping
+# settings and logins) when every build is signed with the same key, so this
+# keystore is generated once and reused across runs, machines and apps.
+# uber-apk-signer's default would pick up ~/.android/debug.keystore when it
+# exists, which differs per machine. Keep this file safe — it's gitignored.
+KEYSTORE="${KEYSTORE:-${SCRIPT_DIR}/keystore/tizentube.keystore}"
+KEYSTORE_ALIAS="${KEYSTORE_ALIAS:-tizentube}"
+KEYSTORE_PASS="${KEYSTORE_PASS:-tizentube}"
 
 # ──────────────────────────── parse args ──────────────────────────
 while [[ $# -gt 0 ]]; do
@@ -268,6 +278,7 @@ fi
 check_or_install java java
 check_or_install adb adb
 check_or_install curl curl
+command -v keytool &>/dev/null || fail "'keytool' not found — it ships with the JDK; make sure the JDK's bin directory is on PATH."
 
 # Detect ImageMagick command (v7 uses magick, v6 uses convert)
 if command -v magick &>/dev/null; then
@@ -456,9 +467,16 @@ java -jar "$APKTOOL_JAR" b "$DECOMPILED_DIR" -o "$UNSIGNED_APK" &>/dev/null \
 ok "APK rebuilt."
 
 # ──────────────────────────── sign APK ────────────────────────────
+if [[ ! -f "$KEYSTORE" ]]; then
+  info "No signing keystore found — generating one at ${KEYSTORE}..."
+  mkdir -p "$(dirname "$KEYSTORE")"
+  keytool -genkeypair -keystore "$KEYSTORE" -alias "$KEYSTORE_ALIAS"     -storepass "$KEYSTORE_PASS" -keypass "$KEYSTORE_PASS"     -keyalg RSA -keysize 2048 -validity 36500     -dname "CN=Rebrander" &>/dev/null     || fail "Failed to generate keystore."
+  ok "Keystore created. Back it up — future updates must be signed with it to keep app data."
+fi
+
 SIGNED_DIR="${WORK_DIR}/signed"
 info "Signing APK with uber-apk-signer (v2+v3)..."
-java -jar "$UBER_SIGNER_JAR" -a "$UNSIGNED_APK" -o "$SIGNED_DIR" 2>&1 | tail -5
+java -jar "$UBER_SIGNER_JAR" -a "$UNSIGNED_APK" -o "$SIGNED_DIR"   --ks "$KEYSTORE" --ksAlias "$KEYSTORE_ALIAS"   --ksPass "$KEYSTORE_PASS" --ksKeyPass "$KEYSTORE_PASS" 2>&1 | tail -5
 
 SIGNED_APK=$(find "$SIGNED_DIR" -name "*.apk" ! -name "*.idsig" | head -1)
 if [[ -z "$SIGNED_APK" ]] || [[ ! -f "$SIGNED_APK" ]]; then
@@ -472,38 +490,87 @@ DIST_APK="${DIST_DIR}/${APP}-${RELEASE}.apk"
 cp "$SIGNED_APK" "$DIST_APK"
 
 # ──────────────────────────── install on device ───────────────────
+# Back up app data via run-as. Only works for debuggable builds (TizenTube is).
+backup_app_data() {
+  local out="$1" dirs
+  adb shell run-as "$APP_PACKAGE" true &>/dev/null || return 1
+  adb shell am force-stop "$APP_PACKAGE" &>/dev/null || true
+  # Skip cache/ and code_cache/ (can be hundreds of MB, regenerated on launch)
+  dirs=$(adb shell run-as "$APP_PACKAGE" ls 2>/dev/null | tr -d "\r" | grep -v -x -E "cache|code_cache" | tr "\n" " ")
+  [[ -n "${dirs// /}" ]] || return 1
+  # shellcheck disable=SC2086
+  adb exec-out run-as "$APP_PACKAGE" tar -cf - $dirs > "$out" || return 1
+  [[ -s "$out" ]] && tar -tf - < "$out" &>/dev/null
+}
+
+restore_app_data() {
+  local in="$1"
+  adb shell run-as "$APP_PACKAGE" true &>/dev/null || return 1
+  adb shell am force-stop "$APP_PACKAGE" &>/dev/null || true
+  adb exec-in run-as "$APP_PACKAGE" tar -xf - < "$in"
+}
+
 if [[ "$DRY_RUN" == true ]]; then
   info "Dry run — skipping install. Signed APK at: ${DIST_APK}"
 else
-  # Every build is signed with uber-apk-signer's debug key, so an app that was
+  # Every build is signed with the same dedicated keystore, so an app that was
   # already rebranded can be updated in place, keeping its settings and logins.
-  # A clean install is only needed when the installed copy has a different
-  # signature -- the upstream release, or nothing installed at all.
-  INSTALLED=false
-  if [[ "$FORCE_CLEAN_INSTALL" != true ]]; then
+  # If the installed copy has a different signature (upstream release, or a
+  # build signed with another key), its data is backed up via run-as, the app
+  # is reinstalled, and the data restored.
+  IS_INSTALLED=false
+  PACKAGES=$(adb shell pm list packages 2>/dev/null | tr -d "\r")
+  grep -q -x "package:${APP_PACKAGE}" <<<"$PACKAGES" && IS_INSTALLED=true
+  INSTALL_OUT=""
+
+  if [[ "$IS_INSTALLED" == true && "$FORCE_CLEAN_INSTALL" != true ]]; then
     info "Updating ${APP_PACKAGE} in place (keeping app data)..."
-    if adb install -r "$SIGNED_APK" >/dev/null 2>&1; then
+    INSTALL_OUT=$(adb install -r "$SIGNED_APK" 2>&1) || true
+    if grep -q "Success" <<<"$INSTALL_OUT"; then
       ok "Updated in place — app data preserved."
-      INSTALLED=true
-    else
-      info "In-place update not possible (different signature, or not installed yet)."
+    elif grep -q "INSTALL_FAILED_UPDATE_INCOMPATIBLE" <<<"$INSTALL_OUT"; then
+      warn "Installed copy is signed with a different key — in-place update not possible."
+      mkdir -p "$BACKUP_DIR"
+      BACKUP_FILE="${BACKUP_DIR}/${APP_PACKAGE}-$(date +%Y%m%d-%H%M%S).tar"
+      info "Backing up app data to ${BACKUP_FILE}..."
+      if backup_app_data "$BACKUP_FILE"; then
+        ok "App data backed up ($(du -h "$BACKUP_FILE" | cut -f1))."
+      else
+        rm -f "$BACKUP_FILE"; BACKUP_FILE=""
+        warn "Could not back up app data (app not debuggable?). Reinstalling will wipe settings and logins."
+        read -rp "       Uninstall and reinstall anyway? [y/N] " answer || answer=""
+        [[ "${answer,,}" == "y" ]] || fail "Aborted — the existing install was left untouched."
+      fi
+
+      info "Uninstalling old ${APP_LABEL} (${APP_PACKAGE})..."
+      adb uninstall "$APP_PACKAGE" &>/dev/null || true
+      info "Installing rebranded APK..."
+      INSTALL_OUT=$(adb install "$SIGNED_APK" 2>&1) || true
+
+      if [[ -n "$BACKUP_FILE" ]] && grep -q "Success" <<<"$INSTALL_OUT"; then
+        info "Restoring app data..."
+        if restore_app_data "$BACKUP_FILE"; then
+          ok "App data restored."
+        else
+          warn "Restore failed. Backup kept at ${BACKUP_FILE}."
+        fi
+      fi
     fi
-  fi
-
-  if [[ "$INSTALLED" != true ]]; then
-    warn "Clean install — ${APP_PACKAGE} settings and logins will be lost."
-    info "Uninstalling old ${APP_LABEL} (${APP_PACKAGE})..."
-    adb uninstall "$APP_PACKAGE" &>/dev/null || true
-
+  else
+    if [[ "$IS_INSTALLED" == true ]]; then
+      warn "Clean install — ${APP_PACKAGE} settings and logins will be lost."
+      info "Uninstalling old ${APP_LABEL} (${APP_PACKAGE})..."
+      adb uninstall "$APP_PACKAGE" &>/dev/null || true
+    fi
     info "Installing rebranded APK..."
-    adb install "$SIGNED_APK" 2>&1 | tail -3
+    INSTALL_OUT=$(adb install "$SIGNED_APK" 2>&1) || true
   fi
 
-  # Verify
-  if adb shell pm list packages | grep -q "$APP_PACKAGE"; then
+  if grep -q "Success" <<<"$INSTALL_OUT"; then
     ok "Successfully installed! '${NEW_APP_NAME}' is now on your device."
   else
-    fail "Installation may have failed. Check your device."
+    echo "$INSTALL_OUT" | tail -3
+    fail "Installation failed. Check the output above."
   fi
 fi
 
